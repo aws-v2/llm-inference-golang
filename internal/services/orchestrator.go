@@ -200,7 +200,7 @@ func (o *OrchestratorService) Start() {
 			"[orchestrator] created ingest job:",
 			job.ID,
 		)
- 
+
 		// --------------------------------------------------
 		// 7. Save VM information against pipeline job
 		// --------------------------------------------------
@@ -216,6 +216,14 @@ func (o *OrchestratorService) Start() {
 				"[orchestrator] failed to save VM info:",
 				err,
 			)
+		}
+		if err := o.repo.UpdatePipelineJobVMSize(job.ID, vm.InstanceClass, vm.VCPUs, vm.MemMiB); err != nil {
+			log.Println("[orchestrator] failed to save VM size:", err)
+		}
+
+		if err := o.repo.MarkPipelineJobRunning(job.ID); err != nil {
+			log.Println("[orchestrator] failed to mark ingest running:", err)
+			continue
 			continue
 		}
 
@@ -601,7 +609,8 @@ func (o *OrchestratorService) buildOrchestratorData(
 ) model.OrchestratorData {
 
 	data := model.OrchestratorData{
-		RunID: runID,
+		RunID:     runID,
+		StepRunID: uuid.New().String(),
 		BaseModel: model.Artifact{
 			Name: "Base Model",
 			Url:  fmt.Sprintf("%s%s", o.controlPlane, baseModel),
@@ -724,9 +733,9 @@ func (o *OrchestratorService) sendPingToVm(
 
 		bytes.NewReader(pyaload),
 	)
-if err != nil {
-    return fmt.Errorf("failed to build ping request: %w", err)
-}
+	if err != nil {
+		return fmt.Errorf("failed to build ping request: %w", err)
+	}
 	req.Header.Set(
 		"Content-Type",
 		"application/json",

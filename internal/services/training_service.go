@@ -27,11 +27,13 @@ type TrainingService struct {
 }
 
 func NewTrainingService(repo *repository.PostgresRepository, nc *nats.Client, natsPrefix string, controlPlaneURL string) *TrainingService {
-	return &TrainingService{repo: repo,
+	service := &TrainingService{repo: repo,
 		nc:              nc,
 		natsPrefix:      natsPrefix,
 		controlPlaneURL: controlPlaneURL,
 	}
+	service.StartSageMakerOutboxRelay()
+	return service
 }
 
 type CreateDefaultBucketRequest struct {
@@ -186,9 +188,9 @@ func (s *TrainingService) UpdateJob(req model.TrainingJobDto) (model.TrainingJob
 	return s.repo.UpdateJob(req)
 }
 
-func (s *TrainingService) RemoveFile(fileId, jobID string ) error {
+func (s *TrainingService) RemoveFile(fileId, jobID string) error {
 
-	return s.repo.RemoveFile(fileId,jobID)
+	return s.repo.RemoveFile(fileId, jobID)
 
 }
 func (s *TrainingService) AddFileRecord(jobID string, reqs []model.AddFileRequest) error {
@@ -365,6 +367,8 @@ func (s *TrainingService) CreateLLMProject(ownerID string, req model.CreateLLMJo
 		CreatedAt:          now,
 		UpdatedAt:          now,
 		CallBack:           req.CallBack,
+		MaxRuntimeSeconds:  req.MaxRuntimeSeconds,
+		MemoryLimitMiB:     req.MemoryLimitMiB,
 	}
 
 	if host == "" {
@@ -556,6 +560,10 @@ func (s *TrainingService) DeleteLLMProject(id string) error {
 	return s.repo.DeleteLLMJob(id)
 }
 
+func (s *TrainingService) GetSageMakerRunRecord(runID string) (*repository.SageMakerRunRecord, error) {
+	return s.repo.GetSageMakerRunRecord(runID)
+}
+
 func (s *TrainingService) HandleVMReportStatus(
 	req model.VMReportStatus,
 ) error {
@@ -576,10 +584,6 @@ func (s *TrainingService) HandleVMReportStatus(
 		req.RunID,
 		req.Step,
 	)
-	log.Printf("-------------->> %+v", job)
-	originalJobVmID := job.VMID
-	originalJobVmIp := job.VMIP
-	originalProjectID := job.ProjectID
 	if err != nil {
 		log.Printf(
 			"2.0 failed to get pipeline job: %v",
@@ -615,6 +619,17 @@ func (s *TrainingService) HandleVMReportStatus(
 			req.Step,
 		)
 	}
+	log.Printf("-------------->> %+v", job)
+	if job.Status == "completed" || job.Status == "failed" {
+		return nil
+	}
+	if req.Status == "busy" {
+		log.Printf("[VMReportStatus] step busy, not billable: run=%s step=%s", req.RunID, req.Step)
+		return nil
+	}
+	originalJobVmID := job.VMID
+	originalJobVmIp := job.VMIP
+	originalProjectID := job.ProjectID
 
 	// Send a message to ec2 to release the vm, nomatter whether its success or failure
 	// as long as it the last step ie deploy
@@ -637,7 +652,7 @@ func (s *TrainingService) HandleVMReportStatus(
 		)
 
 		// Mark the current job failed.
-		err = s.repo.MarkPipelineJobFailed(
+		applied, err := s.repo.MarkPipelineJobFailedIfActive(
 			job.ID,
 			req.Duration,
 		)
@@ -647,6 +662,9 @@ func (s *TrainingService) HandleVMReportStatus(
 				"failed to mark pipeline job failed: %w",
 				err,
 			)
+		}
+		if !applied {
+			return nil
 		}
 
 		// Mark entire pipeline failed.
@@ -688,7 +706,7 @@ func (s *TrainingService) HandleVMReportStatus(
 		)
 	}
 	// Mark current step completed.
-	err = s.repo.MarkPipelineJobCompleted(
+	applied, err := s.repo.MarkPipelineJobCompletedIfActive(
 		job.ID,
 		req.Duration,
 	)
@@ -698,6 +716,9 @@ func (s *TrainingService) HandleVMReportStatus(
 			"failed to mark pipeline job completed: %w",
 			err,
 		)
+	}
+	if !applied {
+		return nil
 	}
 
 	log.Printf(
@@ -901,14 +922,25 @@ func (s *TrainingService) startTrain(
 		log.Printf("Starting training, gettin projrct err %v", err)
 		return err
 	}
+	record, err := s.repo.GetSageMakerRunRecord(runID)
+	if err != nil {
+		return err
+	}
 
 	fmt.Printf("starting trainig* %+v\n", project)
 
 	req := map[string]interface{}{
 		"run_id":        runID,
+		"step_run_id":   uuid.New().String(),
 		"control_plane": fmt.Sprintf("%s/api/v1/llm", s.controlPlaneURL),
 		"entry_point":   project.EntryPoint,
 		"api_key":       project.ApiKey,
+	}
+	if record != nil && record.MaxRuntimeSeconds != nil {
+		req["max_runtime_seconds"] = *record.MaxRuntimeSeconds
+	}
+	if record != nil && record.MemoryLimitMiB != nil {
+		req["memory_limit_mib"] = *record.MemoryLimitMiB
 	}
 
 	_, err = s.callVM(
@@ -916,6 +948,10 @@ func (s *TrainingService) startTrain(
 		"/train",
 		req,
 	)
+	if err != nil && strings.Contains(err.Error(), "HTTP 429") {
+		log.Printf("[VM] training already running for run=%s", runID)
+		return nil
+	}
 
 	return err
 }
@@ -935,6 +971,7 @@ func (s *TrainingService) startValidate(
 
 	req := map[string]interface{}{
 		"run_id":        runID,
+		"step_run_id":   uuid.New().String(),
 		"control_plane": fmt.Sprintf("%s/api/v1/llm", s.controlPlaneURL),
 		"api_key":       project.ApiKey,
 	}
@@ -976,6 +1013,7 @@ func (s *TrainingService) startDeploy(
 
 	req := map[string]interface{}{
 		"run_id":          runID,
+		"step_run_id":     uuid.New().String(),
 		"job_id":          jobid,
 		"deployment_mode": "artifact",
 		"control_plane":   fmt.Sprintf("%s/api/v1/llm", s.controlPlaneURL),
@@ -1155,6 +1193,28 @@ func (s *TrainingService) callVM(
 			resp.StatusCode,
 			string(bodyResp),
 		)
+	}
+
+	var responseEnvelope map[string]interface{}
+	if err := json.Unmarshal(bodyResp, &responseEnvelope); err == nil {
+		if metricsRaw, ok := responseEnvelope["metrics"]; ok && metricsRaw != nil {
+			if metricsJSON, err := json.Marshal(metricsRaw); err == nil {
+				var metrics model.SageMakerMetrics
+				if err := json.Unmarshal(metricsJSON, &metrics); err == nil {
+					var payloadMap map[string]interface{}
+					if err := json.Unmarshal(body, &payloadMap); err == nil {
+						runID, _ := payloadMap["run_id"].(string)
+						apiKey, _ := payloadMap["api_key"].(string)
+						step := strings.TrimPrefix(endpoint, "/")
+						s.IngestSageMakerMetrics(model.VMReportStatus{
+							RunID:   runID,
+							Step:    step,
+							Metrics: &metrics,
+						}, step, "", apiKey)
+					}
+				}
+			}
+		}
 	}
 
 	return bodyResp, nil

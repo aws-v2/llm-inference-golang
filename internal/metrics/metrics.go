@@ -25,9 +25,29 @@ var (
 		Name: "http_request_duration_seconds", Help: "HTTP latency.",
 		Buckets: prometheus.DefBuckets,
 	}, []string{"method", "route"})
+
+	SageMakerSteps = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sagemaker_steps_total", Help: "SageMaker VM step outcomes.",
+	}, []string{"step", "outcome"})
+	SageMakerTrainBilledSeconds = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sagemaker_train_billed_seconds_total", Help: "Billed SageMaker training seconds.",
+	})
+	SageMakerStepDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "sagemaker_step_duration_seconds", Help: "SageMaker VM step duration.",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"step"})
+	SageMakerMetricsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sagemaker_metrics_dropped_total", Help: "SageMaker usage metrics dropped by validation.",
+	}, []string{"reason"})
+	SageMakerBillingPublishFailures = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sagemaker_billing_publish_failures_total", Help: "SageMaker billing publish or outbox failures.",
+	})
 )
 
-func init() { prometheus.MustRegister(reqTotal, reqDuration) }
+func init() {
+	prometheus.MustRegister(reqTotal, reqDuration, SageMakerSteps, SageMakerTrainBilledSeconds,
+		SageMakerStepDuration, SageMakerMetricsDropped, SageMakerBillingPublishFailures)
+}
 
 func Handler() http.Handler { return promhttp.Handler() }
 

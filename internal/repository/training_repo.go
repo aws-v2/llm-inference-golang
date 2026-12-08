@@ -240,16 +240,16 @@ func (r *PostgresRepository) GetAllByOwner(ownerID string) ([]model.TrainingJob,
 	return jobs, nil
 }
 
-func (r *PostgresRepository) RemoveFile(fileId, jobID string,) error {
-	fileQuery :=`delete from llm_training_job_files where id=$1 and project_id=$2`
-		_, err := r.db.Exec(fileQuery,
-			fileId,jobID,
-		)
-		if err != nil {
-			return fmt.Errorf("delete llm_training_job_files (%s): %w", fileId, err)
-		}
+func (r *PostgresRepository) RemoveFile(fileId, jobID string) error {
+	fileQuery := `delete from llm_training_job_files where id=$1 and project_id=$2`
+	_, err := r.db.Exec(fileQuery,
+		fileId, jobID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete llm_training_job_files (%s): %w", fileId, err)
+	}
 
-		return nil
+	return nil
 
 }
 func (r *PostgresRepository) AddFileToLLMJob(jobID string, files []model.LLMTrainingJobFile) error {
@@ -305,9 +305,10 @@ func (r *PostgresRepository) CreateLLMJob(job model.LLMTrainingJob, files []mode
 			training_data_source, training_data_url, training_data_bucket,
 			use_validation_data, training_mode, entry_point, compute,
 			schedule, pipeline, tags, status, owner_id, nodes, edges,
-			progress, session_id, bucket_name, bucket_id, created_at, updated_at, api_key, callback_url
+			progress, session_id, bucket_name, bucket_id, created_at, updated_at, api_key, callback_url,
+			max_runtime_seconds, memory_limit_mib
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
 		)
 	`
 
@@ -325,6 +326,7 @@ func (r *PostgresRepository) CreateLLMJob(job model.LLMTrainingJob, files []mode
 		job.UseValidationData, job.TrainingMode, job.EntryPoint, job.Compute,
 		job.Schedule, pipelineJSON, tagsJSON, job.Status, job.OwnerID, nodesJSON, edgesJSON,
 		job.Progress, job.SessionID, job.BucketName, job.BucketID, job.CreatedAt, job.UpdatedAt, job.ApiKey, job.CallBack,
+		job.MaxRuntimeSeconds, job.MemoryLimitMiB,
 	)
 	if err != nil {
 		return fmt.Errorf("insert llm_training_jobs: %w", err)
@@ -407,7 +409,7 @@ func (r *PostgresRepository) GetAllLLMJobs(ownerID string) ([]model.LLMTrainingJ
 // select distinct vm_id  from pipeline_jobs where status='failed';
 func (r *PostgresRepository) FailedJobs() ([]string, error) {
 	query := `select distinct vm_id  from pipeline_jobs where status='failed' or status='running--'`
-		var vmIds []string
+	var vmIds []string
 
 	rows, err := r.db.Query(query)
 
@@ -889,7 +891,11 @@ func (r *PostgresRepository) GetPipelineJobByRunAndStep(
 			status,
 			vm_id,
 			vm_ip,
-			project_id
+			project_id,
+			started_at,
+			instance_class,
+			vcpus,
+			mem_mib
 
 		FROM pipeline_jobs
 		WHERE run_id = $1
@@ -912,6 +918,10 @@ func (r *PostgresRepository) GetPipelineJobByRunAndStep(
 		&job.VMID,
 		&job.VMIP,
 		&job.ProjectID,
+		&job.StartedAt,
+		&job.InstanceClass,
+		&job.VCPUs,
+		&job.MemMiB,
 	)
 
 	if err == sql.ErrNoRows {
@@ -1034,6 +1044,128 @@ func (r *PostgresRepository) MarkPipelineJobCompleted(
 		jobID,
 	)
 
+	return err
+}
+
+func (r *PostgresRepository) MarkPipelineJobCompletedIfActive(jobID string, duration float64) (bool, error) {
+	result, err := r.db.Exec(`
+		UPDATE pipeline_jobs
+		SET status = 'completed', completed_at = NOW(), duration_seconds = $1, updated_at = NOW()
+		WHERE id = $2 AND status NOT IN ('completed', 'failed')`,
+		duration, jobID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return err == nil && n > 0, err
+}
+
+func (r *PostgresRepository) MarkPipelineJobFailedIfActive(jobID string, duration float64) (bool, error) {
+	result, err := r.db.Exec(`
+		UPDATE pipeline_jobs
+		SET status = 'failed', completed_at = NOW(), duration_seconds = $1, updated_at = NOW()
+		WHERE id = $2 AND status NOT IN ('completed', 'failed')`,
+		duration, jobID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return err == nil && n > 0, err
+}
+
+func (r *PostgresRepository) UpdatePipelineJobVMSize(jobID, instanceClass string, vcpus, memMiB int) error {
+	_, err := r.db.Exec(`
+		UPDATE pipeline_jobs
+		SET instance_class = $1, vcpus = $2, mem_mib = $3, updated_at = NOW()
+		WHERE id = $4`,
+		instanceClass, vcpus, memMiB, jobID)
+	return err
+}
+
+type SageMakerRunRecord struct {
+	RunID             string
+	ProjectID         string
+	OwnerID           string
+	JobID             string
+	APIKey            string
+	MaxRuntimeSeconds *int64
+	MemoryLimitMiB    *int64
+	InstanceClass     string
+	VCPUs             int
+	MemMiB            int
+}
+
+func (r *PostgresRepository) GetSageMakerRunRecord(runID string) (*SageMakerRunRecord, error) {
+	var record SageMakerRunRecord
+	record.RunID = runID
+	err := r.db.QueryRow(`
+		SELECT pr.project_id, p.owner_id, p.id, COALESCE(p.api_key, ''),
+		       p.max_runtime_seconds, p.memory_limit_mib,
+		       pj.instance_class, pj.vcpus, pj.mem_mib
+		FROM pipeline_runs pr
+		JOIN llm_training_jobs p ON p.id = pr.project_id
+		LEFT JOIN pipeline_jobs pj ON pj.run_id = pr.id
+		WHERE pr.id = $1
+		ORDER BY pj.created_at DESC
+		LIMIT 1`, runID).Scan(
+		&record.ProjectID, &record.OwnerID, &record.JobID, &record.APIKey,
+		&record.MaxRuntimeSeconds, &record.MemoryLimitMiB,
+		&record.InstanceClass, &record.VCPUs, &record.MemMiB)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
+func (r *PostgresRepository) InsertSageMakerUsageOutbox(eventID, subject string, payload []byte) (bool, error) {
+	result, err := r.db.Exec(`
+		INSERT INTO sagemaker_usage_outbox(event_id, subject, payload)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (event_id) DO NOTHING`,
+		eventID, subject, payload)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+type SageMakerUsageOutboxRow struct {
+	EventID string
+	Subject string
+	Payload []byte
+}
+
+func (r *PostgresRepository) GetPendingSageMakerUsageOutbox(limit int) ([]SageMakerUsageOutboxRow, error) {
+	rows, err := r.db.Query(`
+		SELECT event_id, subject, payload
+		FROM sagemaker_usage_outbox
+		WHERE delivered = FALSE
+		ORDER BY created_at ASC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []SageMakerUsageOutboxRow
+	for rows.Next() {
+		var item SageMakerUsageOutboxRow
+		if err := rows.Scan(&item.EventID, &item.Subject, &item.Payload); err != nil {
+			return nil, err
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+func (r *PostgresRepository) MarkSageMakerUsageOutboxDelivered(eventID string) error {
+	_, err := r.db.Exec(`
+		UPDATE sagemaker_usage_outbox
+		SET delivered = TRUE, delivered_at = NOW()
+		WHERE event_id = $1 AND delivered = FALSE`, eventID)
 	return err
 }
 

@@ -41,20 +41,29 @@ func AuthMiddleware(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, ContextKeyRequestId, requestID)
 		ctx = context.WithValue(ctx, ContextKeyAuthMethod, authMethod)
 
+		// VM reports authenticate with X-Api-Key. Do not require the websocket
+		// X-User-* identity headers on this machine-to-machine route.
+		if strings.Contains(r.URL.Path, "/vm/report-status/") {
+			if r.Header.Get("X-Api-Key") == "" {
+				utils.WriteJSONError(w, http.StatusUnauthorized, fmt.Errorf("missing X-Api-Key"))
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
 		// Public requests don't require authentication headers.
 		if strings.Contains(requestID, "public-req") {
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
-
-
 		// Validate required headers.
 		headers := map[string]string{
-			"X-User-Id":      userID,
-			"X-User-Role":    role,
-			"X-Auth-Method":  authMethod,
-			"X-Request-Id":   requestID,
+			"X-User-Id":     userID,
+			"X-User-Role":   role,
+			"X-Auth-Method": authMethod,
+			"X-Request-Id":  requestID,
 		}
 
 		for name, value := range headers {

@@ -13,7 +13,6 @@ type Manifest struct {
 	Parameters map[string]string `json:"parameters"`
 }
 
- 
 type VMSpecs struct {
 	CPU     int `json:"cpu" binding:"required"`
 	RAM     int `json:"ram" binding:"required"` // MB
@@ -31,11 +30,11 @@ type EC2ProvisionRequest struct {
 	Config     json.RawMessage `json:"config,omitempty"` // profile-specific config, opaque to the core service
 }
 
-
 type SageMakerVM struct {
-	VMIP string `json:"vm_ip"`
-	VMID string `json:"vm_id"`
-		Code int `json:"code"`
-
-
+	VMIP          string `json:"vm_ip"`
+	VMID          string `json:"vm_id"`
+	Code          int    `json:"code"`
+	InstanceClass string `json:"instance_class,omitempty"`
+	VCPUs         int    `json:"vcpus,omitempty"`
+	MemMiB        int    `json:"mem_mib,omitempty"`
 }

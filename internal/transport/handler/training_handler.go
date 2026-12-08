@@ -54,7 +54,6 @@ func (h *TrainingHandler) RemoveFile(w http.ResponseWriter, r *http.Request) {
 
 	utils.WriteJSONSucces(w, http.StatusOK, "Files removed successfully", fileID)
 
-
 }
 func (h *TrainingHandler) AddFileRecord(w http.ResponseWriter, r *http.Request) {
 	requestID := middleware.GetRequestID(r)
@@ -287,13 +286,26 @@ func (h *TrainingHandler) HandleVMReportStatus(w http.ResponseWriter, r *http.Re
 	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		log.Printf("Error decoding vm status response %v", err)
+		utils.WriteJSONError(w, http.StatusBadRequest, err)
 		return
 	}
+	req.Step = step
 
 	log.Printf("this step is %v", step)
 	log.Printf("The returned data: run_id %v, step: %v, status: %v, duration:%v", req.RunID, req.Step, req.Status, req.Duration)
 
-	h.service.HandleVMReportStatus(req)
+	callerOwner := middleware.GetOwnerID(r)
+	callerAPIKey := r.Header.Get("X-Api-Key")
+	record, recordErr := h.service.GetSageMakerRunRecord(req.RunID)
+	if recordErr != nil || record == nil || callerAPIKey != record.APIKey {
+		log.Printf("[VMReportStatus] unauthorized report for run=%s", req.RunID)
+		utils.WriteJSONSucces(w, http.StatusOK, "Projects retrieved successfully", "")
+		return
+	}
+	if err := h.service.HandleVMReportStatus(req); err != nil {
+		log.Printf("[VMReportStatus] status update failed safely: %v", err)
+	}
+	h.service.IngestSageMakerMetrics(req, step, callerOwner, callerAPIKey)
 
 	utils.WriteJSONSucces(w, http.StatusOK, "Projects retrieved successfully", "")
 
